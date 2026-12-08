@@ -74,6 +74,14 @@ h1,h2,h3{font-weight:700;line-height:1.05;text-wrap:balance}
 
 /* Intro */
 .letter{background:rgba(255,255,255,.06);border-left:4px solid var(--yellow);border-radius:0 12px 12px 0;padding:10px 12px;font-size:16px;line-height:1.45}
+.sala{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.slot{border:3px solid var(--edge);border-radius:16px;padding:14px 8px;display:flex;flex-direction:column;align-items:center;gap:8px;font:700 20px var(--f-ui);background:rgba(255,255,255,.05)}
+.slot small{font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted,#9aa3b5);font-weight:700}
+.slot .dot{width:14px;height:14px;border-radius:50%;background:#58607a;box-shadow:0 0 0 4px rgba(255,255,255,.06)}
+.slot.on{border-color:#00c46a}.slot.on .dot{background:#00e07a;box-shadow:0 0 0 4px rgba(0,224,122,.25),0 0 14px #00e07a}.slot.on small{color:#7dffb8}
+.slot.wait .dot{animation:pulse 1.2s infinite}
+@keyframes pulse{50%{opacity:.25}}
+.count{font:700 64px var(--f-ui);text-align:center;color:var(--yellow);line-height:1}
 .picks{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 .pick{appearance:none;cursor:pointer;border:3px solid var(--edge);background:rgba(255,255,255,.06);border-radius:16px;padding:12px 8px;color:#fff;font:700 20px var(--f-ui);display:flex;flex-direction:column;align-items:center;gap:6px;box-shadow:0 4px 0 rgba(0,0,0,.35)}
 .pick:active{transform:translateY(3px);box-shadow:0 1px 0 rgba(0,0,0,.35)}
@@ -177,6 +185,8 @@ canvas.draw{display:block;width:100%;aspect-ratio:1/1;touch-action:none}
 const CONFIG = {
   demo: true, // true = muestra la respuesta correcta para probar. Poner false antes de entregar.
   whatsappPapa: "56983834876",
+  // Sala de espera: los dos tienen que estar conectados para empezar (solo la primera vez).
+  sala: "mision-rio-rnt-ant-7k3q9x2v",
   intro: "¿Se acuerdan de cuando eran más chicos y les hacía pistas para encontrar los regalos de Navidad? Bueno, ahora les dejo un pequeño desafío para que sea más entretenido. Al final del juego hay una palabra clave que me tienen que mandar, y así desbloquean la transferencia de su regalito.",
   claveB64: "T1JOSVRPUlJJTkNP",
 
@@ -724,10 +734,76 @@ function openIntro(){
   `, true);
   const go = j => {
     try{ actx = actx || new (window.AudioContext||window.webkitAudioContext)(); actx.resume&&actx.resume(); }catch(e){}
-    state.jugador = j; save(); startPlaying();
+    state.jugador = j; save();
+    if(state.sincronizado) startPlaying(); else openSala();
   };
   if(yaJuega) $("#cont").onclick = () => go(state.jugador);
   else document.querySelectorAll(".pick").forEach(b=>b.onclick=()=>go(b.dataset.j));
+}
+/* ---------- Sala de espera (solo para empezar) ---------- */
+// Cada celular avisa "estoy aquí" cada pocos segundos por un canal público (ntfy.sh)
+// y escucha al otro. Cuando los dos están, cuenta regresiva y parte el juego.
+const DEV = (()=>{ try{ let d=localStorage.getItem("mision-rio-dev"); if(!d){ d=Math.random().toString(36).slice(2,10); localStorage.setItem("mision-rio-dev",d); } return d; }catch(e){ return Math.random().toString(36).slice(2,10); } })();
+const SYNC = window.__syncMock || {
+  pub(obj){ return fetch(`https://ntfy.sh/${CONFIG.sala}`, {method:"POST", body:JSON.stringify(obj)}); },
+  sub(onMsg, onState){
+    const es = new EventSource(`https://ntfy.sh/${CONFIG.sala}/sse?since=15s`);
+    es.onopen = () => onState(true);
+    es.onerror = () => onState(false);
+    es.onmessage = e => { try{ const m=JSON.parse(e.data); if(m.event==="message") onMsg(JSON.parse(m.message)); }catch(err){} };
+    return () => es.close();
+  }
+};
+let salaStop = null;
+function openSala(){
+  const yo = state.jugador, otro = yo==="renato"?"antonia":"renato";
+  const nOtro = PERSONAJES[otro].nombre;
+  openModal(`
+    <span class="eyebrow">Sala de espera</span>
+    <h2 class="title-l">Esto se juega en dupla</h2>
+    <p class="dim">La misión parte cuando ${esc(nOtro)} también abra el juego en su celular. Avísale.</p>
+    <div class="sala">
+      <div class="slot on"><span class="dot"></span>${esc(PERSONAJES[yo].nombre)}<small>Conectado</small></div>
+      <div class="slot wait" id="slotOtro"><span class="dot"></span>${esc(nOtro)}<small id="estOtro">Esperando…</small></div>
+    </div>
+    <div id="cuenta" hidden></div>
+    <p class="feedback" id="salaMsg" aria-live="polite"></p>
+    <button class="btn ghost" id="volver" type="button">Volver</button>
+    ${CONFIG.demo?`<button class="btn ghost" id="saltar" type="button" style="font-size:13px">Modo prueba · saltar espera</button>`:""}
+  `, true);
+  let lastSeen = 0, mismo = 0, conectado = false, fallas = 0, contando = false;
+  const enviar = () => { SYNC.pub({j:yo, d:DEV, t:Date.now()}).then(r=>{ fallas = r&&r.ok===false ? fallas+1 : 0; }).catch(()=>fallas++); };
+  const unsub = SYNC.sub(m => {
+    if(!m || m.d===DEV) return;
+    if(m.j===otro) lastSeen = Date.now();
+    else if(m.j===yo) mismo = Date.now();
+  }, ok => { conectado = ok; });
+  enviar();
+  const hb = setInterval(enviar, 6000);
+  const tick = setInterval(() => {
+    const ahora = Date.now(), esta = ahora-lastSeen < 16000;
+    $("#slotOtro").classList.toggle("on", esta); $("#slotOtro").classList.toggle("wait", !esta);
+    $("#estOtro").textContent = esta ? "Conectado" : "Esperando…";
+    const msg = $("#salaMsg");
+    if(ahora-mismo < 16000){ msg.className="feedback no"; msg.textContent=`Ojo: el otro celular también eligió ${PERSONAJES[yo].nombre}. Uno tiene que ser ${nOtro}.`; }
+    else if(fallas>=3 && !conectado){ msg.className="feedback no"; msg.textContent="No hay conexión. Revisen el internet de los dos celulares."; }
+    else { msg.textContent=""; }
+    if(esta && !contando) cuenta();
+  }, 500);
+  salaStop = () => { clearInterval(hb); clearInterval(tick); unsub && unsub(); salaStop = null; };
+  function cuenta(){
+    contando = true; enviar(); beep("ok");
+    const c = $("#cuenta"); c.hidden = false; let n = 3;
+    c.innerHTML = `<p style="text-align:center;font-weight:700">¡Los dos están conectados!</p><div class="count">${n}</div>`;
+    const t = setInterval(() => {
+      if(!salaStop){ clearInterval(t); return; }
+      n--; if(n>0){ c.querySelector(".count").textContent = n; beep("ok"); return; }
+      clearInterval(t); salaStop && salaStop();
+      state.sincronizado = true; save(); startPlaying();
+    }, 1000);
+  }
+  $("#volver").onclick = () => { salaStop && salaStop(); state.jugador = null; save(); openIntro(); };
+  if($("#saltar")) $("#saltar").onclick = () => { salaStop && salaStop(); state.sincronizado = true; save(); startPlaying(); };
 }
 function startPlaying(){
   lobbyMode = false;
